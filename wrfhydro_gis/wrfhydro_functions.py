@@ -2398,11 +2398,61 @@ def forecast_points(in_csv, rootgrp, bsn_msk, projdir, DX, WKT, fdir, fac, strm)
     out_ds = ogr.GetDriverByName(VectorDriver).CopyDataSource(ds, frxst_FC)    # Copy to file on disk
     ds = out_ds = None
 
-    # Snap pour points to channel grid within a tolerance
-    wbt.jenson_snap_pour_points(frxst_FC, strm, snapPour1, snap_dist2)
-
-    # Convert point shapefile to raster
-    frxst_raster = FeatToRaster(frxst_FC, fac, 'RASTID', gdal.GDT_Int32, NoData=NoDataVal)
+    # Snap pour points onto the channel network (array-based, deterministic).
+    # The raw CSV positions can fall 1-2 cells off the derived channel network; the
+    # LINKID/gage association in Routing_Table looks up the LINKID grid at the
+    # frxst_pts cell, and both Whitebox snaps proved unreliable here (jenson snap
+    # never moved points for this 0-on-channel stream raster; the flow-accumulation
+    # snap missed points ~1 km off the network), which silently dropped gage
+    # associations (and CHANOBS output). Each point moves to the highest-flow-
+    # accumulation channel cell within snap_dist2, and the same snapped points feed
+    # frxst_pts, the basin delineation and the gage lookup so all three stay
+    # mutually consistent.
+    strm_ds = gdal.Open(strm, 0)
+    strm_band = strm_ds.GetRasterBand(1)
+    strm_arr = strm_band.ReadAsArray()
+    strm_ndv = strm_band.GetNoDataValue()
+    fac_ds = gdal.Open(fac, 0)
+    fac_arr = fac_ds.GetRasterBand(1).ReadAsArray()
+    fac_GT = fac_ds.GetGeoTransform()
+    fac_ds = strm_ds = strm_band = None
+    zeros = int((strm_arr == 0).sum())
+    pos = int((strm_arr > 0).sum())
+    channel_mask = (strm_arr == 0) if zeros < pos else (strm_arr > 0)          # Auto-detect 0-on-channel vs value-on-channel
+    snapped_FC = os.path.join(projdir, snapPour2)
+    src_ds = ogr.Open(frxst_FC, 0)
+    if os.path.exists(snapped_FC):
+        ogr.GetDriverByName(VectorDriver).DeleteDataSource(snapped_FC)
+    snap_ds = ogr.GetDriverByName(VectorDriver).CopyDataSource(src_ds, snapped_FC)
+    snap_lyr = snap_ds.GetLayer()
+    n_moved = 0
+    for feat in snap_lyr:
+        geom = feat.GetGeometryRef()
+        col = int((geom.GetX() - fac_GT[0]) / fac_GT[1])
+        row = int((geom.GetY() - fac_GT[3]) / fac_GT[5])
+        rad = int(snap_dist2 / abs(fac_GT[1]))
+        r0, r1 = max(0, row - rad), min(strm_arr.shape[0], row + rad + 1)
+        c0, c1 = max(0, col - rad), min(strm_arr.shape[1], col + rad + 1)
+        best = None
+        for rr in range(r0, r1):
+            for cc in range(c0, c1):
+                if channel_mask[rr, cc]:
+                    key = (fac_arr[rr, cc], -(abs(rr - row) + abs(cc - col)))
+                    if best is None or key > best[0]:
+                        best = (key, rr, cc)
+        if best is not None:
+            _, rr, cc = best
+            nx = fac_GT[0] + (cc + 0.5) * fac_GT[1]
+            ny = fac_GT[3] + (rr + 0.5) * fac_GT[5]
+            new_geom = ogr.Geometry(ogr.wkbPoint)
+            new_geom.AddPoint_2D(float(nx), float(ny))
+            feat.SetGeometry(new_geom)
+            snap_lyr.SetFeature(feat)
+            n_moved += 1
+    snap_ds = snap_lyr = src_ds = None
+    del strm_arr, fac_arr, channel_mask
+    print('    Snapped {0} forecast points onto channel cells (max flow accumulation within {1} m).'.format(n_moved, snap_dist2))
+    frxst_raster = FeatToRaster(snapped_FC, fac, 'RASTID', gdal.GDT_Int32, NoData=NoDataVal)
     frxst_raster_arr = BandReadAsArray(frxst_raster.GetRasterBand(1))
     frxst_raster = None
     frxst_raster_arr[frxst_raster_arr==0] = NoDataVal                           # Replace 0 with WRF-Hydro NoData value
@@ -2414,9 +2464,6 @@ def forecast_points(in_csv, rootgrp, bsn_msk, projdir, DX, WKT, fdir, fac, strm)
         w = csv.writer(f)
         w.writerow(['frxst_pts', 'GageID'])
         w.writerows(sorted(gage_lookup.items()))
-
-    # Snap pour points to flow accumulation grid within a tolerance
-    wbt.snap_pour_points(frxst_FC, fac, snapPour2, snap_dist2)
 
     # Delineate above points
     watershed_file = os.path.join(projdir, watersheds)
@@ -2430,8 +2477,10 @@ def forecast_points(in_csv, rootgrp, bsn_msk, projdir, DX, WKT, fdir, fac, strm)
 
     # Delete temporary point shapefiles
     ogr.GetDriverByName(VectorDriver).DeleteDataSource(frxst_FC)
-    ogr.GetDriverByName(VectorDriver).DeleteDataSource(os.path.join(projdir, snapPour1))
-    ogr.GetDriverByName(VectorDriver).DeleteDataSource(os.path.join(projdir, snapPour2))
+    for tmp_shp in (snapPour1, snapPour2):
+        tmp_path = os.path.join(projdir, tmp_shp)
+        if os.path.exists(tmp_path):
+            ogr.GetDriverByName(VectorDriver).DeleteDataSource(tmp_path)
 
     # Set mask for future raster output
     if bsn_msk:
